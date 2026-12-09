@@ -18,6 +18,7 @@ import (
 	mcell "github.com/triageagent-dev/x-ray/v2/api/v1"
 	"github.com/triageagent-dev/x-ray/v2/internal/observability"
 	"github.com/triageagent-dev/x-ray/v2/pkg/memstore"
+	"github.com/triageagent-dev/x-ray/v2/pkg/memstore/cellsync"
 	"github.com/triageagent-dev/x-ray/v2/pkg/memstore/hub"
 	"github.com/triageagent-dev/x-ray/v2/pkg/memstore/index"
 )
@@ -1268,6 +1269,65 @@ func (s *MemoryStore) Restore(ctx context.Context, it *MemoryItem) {
 	if _, err := s.cells.Index(embedCtx, entryOf(item)); err != nil {
 		s.logger.Warn().Err(err).Str("id", item.ID).Msg("restore: embed failed; the item is kept for keyword search")
 	}
+}
+
+// ExportCells returns every item the store holds, private and retired ones
+// included, as the MemoryCell a Kubernetes host would store for it (specOf, with
+// the resource name and labels Persist gives it), for a program that persists
+// the store itself. A cell the vector index holds carries its vector in
+// Spec.Embedding and the FingerprintAnnotation of its text, so RestoreCell seeds
+// it back with no embedder call; a private, retired or never-embedded cell
+// carries neither and is embedded again if it becomes searchable.
+func (s *MemoryStore) ExportCells() []mcell.MemoryCell {
+	items := s.eng.AllItems()
+	out := make([]mcell.MemoryCell, 0, len(items))
+	for _, it := range items {
+		cell := mcell.MemoryCell{Spec: specOf(viewOf(it), s.instance)}
+		cell.Name = cellResourceName(it.ID)
+		cell.Labels = map[string]string{"xray.triageagent.dev/managed": "true", cellsync.KindLabel: it.Kind}
+		if s.cells != nil {
+			if vec := s.cells.Embedding(it.ID); len(vec) > 0 {
+				cell.Spec.Embedding = index.EncodeEmbedding(vec)
+				cell.Annotations = map[string]string{
+					index.FingerprintAnnotation: s.cells.EmbeddingFingerprint(entryOfCell(&cell), cell.Spec.Embedding),
+				}
+			}
+		}
+		out = append(out, cell)
+	}
+	return out
+}
+
+// RestoreCell puts back a cell ExportCells returned: the item as the cell holds
+// it, and, for an active cell that a startup seed would index
+// (cellsync.ShouldSeed), its vector. The vector is the cell's own when its
+// fingerprint matches its text (no embedder call); otherwise the cell is
+// embedded now, and the new vector and its fingerprint are set on cell, and
+// changed is true: the caller writes the cell back, or the next restore embeds
+// it again. A failed embed leaves the item for keyword search and returns the
+// error.
+func (s *MemoryStore) RestoreCell(ctx context.Context, cell *mcell.MemoryCell) (changed bool, err error) {
+	item := itemOfCell(cell)
+	s.eng.Put(item)
+	if !item.IsActive() || s.cells == nil || !cellsync.ShouldSeed(cell, syncOptions()) {
+		return false, nil
+	}
+	embedCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	doc := entryOf(item)
+	embedded, err := s.cells.SeedOrEmbed(embedCtx, cell, doc)
+	if err != nil {
+		return false, fmt.Errorf("restore cell %s: %w", item.ID, err)
+	}
+	if embedded == "" {
+		return false, nil
+	}
+	cell.Spec.Embedding = embedded
+	if cell.Annotations == nil {
+		cell.Annotations = map[string]string{}
+	}
+	cell.Annotations[index.FingerprintAnnotation] = s.cells.EmbeddingFingerprint(doc, embedded)
+	return true, nil
 }
 
 // ── episodic memory ───────────────────────────────────────────────────

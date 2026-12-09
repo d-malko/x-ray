@@ -179,6 +179,23 @@ func (s *CellStore) SetQueryEmbedCounter(fn func(hit bool)) {
 	}
 }
 
+// Embedding returns a copy of the vector the index holds for the cell id, or
+// nil when the cell is not in the index (never embedded, private, retired or
+// deleted). With EmbeddingFingerprint it is what a host that persists cells
+// itself writes as Spec.Embedding, so the cell is seeded back with no embedder
+// call (SeedOrEmbed).
+func (s *CellStore) Embedding(id string) []float32 {
+	for _, idx := range s.snapshotSubjects() {
+		idx.mu.RLock()
+		e, ok := idx.entries[id]
+		idx.mu.RUnlock()
+		if ok {
+			return append([]float32(nil), e.Embedding...)
+		}
+	}
+	return nil
+}
+
 // FingerprintAnnotation is the MemoryCell annotation that records what the
 // cell's stored embedding (Spec.Embedding) was made from:
 // EmbeddingFingerprint of the cell's text and of that embedding. It is written
