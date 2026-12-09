@@ -3,6 +3,8 @@ package memory_test
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"testing"
 
@@ -140,4 +142,57 @@ func TestStorePathAndFileAreExclusive(t *testing.T) {
 	_, err := memory.New(context.Background(),
 		memory.WithFile(filepath.Join(dir, "m.json")), memory.WithStorePath(filepath.Join(dir, "m.db")))
 	assert.Error(t, err)
+}
+
+// downServer is an embedding endpoint that refuses every request.
+func downServer(t *testing.T, calls *int) string {
+	t.Helper()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		*calls++
+		http.Error(w, "model not loaded", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(ts.Close)
+	return ts.URL
+}
+
+// A restore whose embedder fails does not fail New: the items stay for keyword
+// search, and RestoreFailures names them. A later start with the embedder back
+// embeds them and reports nothing.
+func TestStorePathEmbedFailureReported(t *testing.T) {
+	ctx := context.Background()
+	writes := storePathWrites()
+
+	// A file whose rows have no vector: written by a store without an embedder.
+	path := filepath.Join(t.TempDir(), "memory.db")
+	plain := newStore(t, memory.WithStorePath(path))
+	for _, w := range writes {
+		_, err := plain.Upsert(ctx, w)
+		require.NoError(t, err)
+	}
+	ids, err := plain.RestoreFailures()
+	assert.Empty(t, ids)
+	assert.NoError(t, err)
+	require.NoError(t, plain.Close())
+
+	var downCalls int
+	down, err := memory.New(ctx, memory.WithEmbeddings(downServer(t, &downCalls), "fake", 16), memory.WithStorePath(path))
+	require.NoError(t, err, "a failed embed must not fail New")
+	assert.Positive(t, downCalls, "the restore asked the model")
+	ids, err = down.RestoreFailures()
+	assert.Len(t, ids, len(writes), "every item was restored without a vector")
+	assert.ElementsMatch(t, []string{"item-0", "item-1", "item-2", "item-3", "item-4"}, ids)
+	assert.ErrorContains(t, err, "503")
+	got, gerr := down.Get(ctx, "item-1")
+	require.NoError(t, gerr, "the item is kept")
+	assert.Equal(t, writes[1].Content, got.Content)
+	assert.Contains(t, searchIDs(t, down, "outage"), "item-1", "keyword search still finds the item")
+	require.NoError(t, down.Close())
+
+	var calls int
+	up := newStore(t, memory.WithEmbeddings(embeddingServer(t, &calls), "fake", 16), memory.WithStorePath(path))
+	t.Cleanup(func() { _ = up.Close() })
+	assert.GreaterOrEqual(t, calls, len(writes), "the next start embedded the items")
+	ids, err = up.RestoreFailures()
+	assert.Empty(t, ids)
+	assert.NoError(t, err)
 }

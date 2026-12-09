@@ -29,6 +29,10 @@ type Store struct {
 	// names it has, so a save deletes the rows of items that are gone.
 	cells   *ixray.SQLiteCells
 	written map[string]struct{}
+	// unembedded and restoreErr are what New could not embed when it restored
+	// the file: the item IDs and the first error. See RestoreFailures.
+	unembedded []string
+	restoreErr error
 }
 
 var _ xray.Memory = (*Store)(nil)
@@ -152,7 +156,7 @@ func (s *Store) Close() error {
 // openCells restores every cell of the SQLite file at path. A cell embedded
 // again (no vector, or one made from another text) is written back, so the
 // next start does not embed it. A failed embed keeps the item for keyword
-// search; the next start tries again.
+// search and is reported by RestoreFailures; the next start tries again.
 func (s *Store) openCells(ctx context.Context, path string) error {
 	if dir := filepath.Dir(path); dir != "." {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -172,7 +176,14 @@ func (s *Store) openCells(ctx context.Context, path string) error {
 	var reembedded []mcell.MemoryCell
 	for i := range loaded {
 		s.written[loaded[i].Name] = struct{}{}
-		if changed, _ := s.m.RestoreCell(ctx, &loaded[i]); changed {
+		changed, err := s.m.RestoreCell(ctx, &loaded[i])
+		if err != nil {
+			s.unembedded = append(s.unembedded, loaded[i].Spec.ID)
+			if s.restoreErr == nil {
+				s.restoreErr = err
+			}
+		}
+		if changed {
 			reembedded = append(reembedded, loaded[i])
 		}
 	}
@@ -184,6 +195,15 @@ func (s *Store) openCells(ctx context.Context, path string) error {
 	}
 	s.cells = cells
 	return nil
+}
+
+// RestoreFailures reports the items New restored from the WithStorePath file
+// without a vector of their text, because the embedder failed (it is down, or
+// refused the text), and the first such error. Those items are found by
+// keyword search only, until a later start embeds them. ids is empty when every
+// item was restored with its vector, and always without WithStorePath.
+func (s *Store) RestoreFailures() (ids []string, err error) {
+	return append([]string(nil), s.unembedded...), s.restoreErr
 }
 
 // saveCells writes every item to the SQLite file and deletes the rows of items
