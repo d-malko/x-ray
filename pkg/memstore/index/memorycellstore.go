@@ -67,6 +67,11 @@ type CellSearchResult struct {
 type cellEntry struct {
 	Cell      IndexEntry
 	Embedding []float32
+	// Source is the SourceFingerprint of the text Embedding was made from, or
+	// empty when that is not known (a stale vector seeded as a fallback). It
+	// differs from SourceFingerprint(Cell) when the cell's text changed and its
+	// re-embed failed: the entry then holds the new text and the old vector.
+	Source string
 }
 
 // cellNodeEmbedding is the HNSW vector node for a memory cell.
@@ -151,9 +156,15 @@ func (s *subjectIndex) freshen() {
 }
 
 func (s *subjectIndex) insert(doc IndexEntry, embedding []float32) {
+	s.insertFrom(doc, embedding, "")
+}
+
+// insertFrom is insert with the SourceFingerprint of the text embedding was
+// made from (cellEntry.Source).
+func (s *subjectIndex) insertFrom(doc IndexEntry, embedding []float32, source string) {
 	s.mu.Lock()
 	old, ok := s.entries[doc.ID]
-	s.entries[doc.ID] = cellEntry{Cell: doc, Embedding: embedding}
+	s.entries[doc.ID] = cellEntry{Cell: doc, Embedding: embedding, Source: source}
 	switch {
 	case ok && sameVector(old.Embedding, embedding):
 		// Re-seeding an unchanged cell (every reconcile does) refreshes the entry
@@ -493,7 +504,7 @@ func (s *CellStore) Index(ctx context.Context, doc IndexEntry) ([]float32, error
 	if !s.checkDim(doc.ID, embedding) {
 		return nil, fmt.Errorf("embed cell %s: dimension %d does not match index dimension", doc.ID, len(embedding))
 	}
-	s.put(doc, embedding)
+	s.put(doc, embedding, s.SourceFingerprint(doc))
 	return embedding, nil
 }
 
@@ -505,28 +516,37 @@ func (s *CellStore) Index(ctx context.Context, doc IndexEntry) ([]float32, error
 // The dimension is the embedder's configured output dimension when known, so a
 // stale wrong-dimension cell seeded first cannot lock the store to a wrong
 // shape; a seeded vector only sets it when it is not known.
+//
+// The vector is taken as made from doc's text: EmbeddingOf reports it with
+// doc's SourceFingerprint.
 func (s *CellStore) SeedFromEmbedding(doc IndexEntry, embedding []float32) bool {
+	return s.seed(doc, embedding, s.SourceFingerprint(doc))
+}
+
+// seed is SeedFromEmbedding with the SourceFingerprint of the text the vector
+// was made from, empty when that is not known.
+func (s *CellStore) seed(doc IndexEntry, embedding []float32, source string) bool {
 	if len(embedding) == 0 {
 		return true
 	}
 	if !s.checkDim(doc.ID, embedding) {
 		return false
 	}
-	s.put(doc, embedding)
+	s.put(doc, embedding, source)
 	return true
 }
 
 // put inserts doc into its subject's index and takes it out of any other: a
 // cell whose subject changed would otherwise stay in its old subject's index
 // too, and a search across subjects would return it twice.
-func (s *CellStore) put(doc IndexEntry, embedding []float32) {
+func (s *CellStore) put(doc IndexEntry, embedding []float32, source string) {
 	target := s.getOrCreate(doc.Subject)
 	for _, idx := range s.snapshotSubjects() {
 		if idx != target {
 			idx.remove(doc.ID)
 		}
 	}
-	target.insert(doc, embedding)
+	target.insertFrom(doc, embedding, source)
 }
 
 // Search returns the top-k results across every subject's index. An optional

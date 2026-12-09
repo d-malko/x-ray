@@ -196,6 +196,38 @@ func (s *CellStore) Embedding(id string) []float32 {
 	return nil
 }
 
+// EmbeddingOf is Embedding together with the SourceFingerprint of the text the
+// vector was made from, empty when that is not known. A host that persists
+// cells writes the vector only when source equals SourceFingerprint of the
+// cell's current text: after a text change whose re-embed failed the index
+// still holds the old text's vector, and a fingerprint of the new text written
+// beside it would make SeedOrEmbed seed that vector as current.
+func (s *CellStore) EmbeddingOf(id string) (vec []float32, source string) {
+	for _, idx := range s.snapshotSubjects() {
+		idx.mu.RLock()
+		e, ok := idx.entries[id]
+		idx.mu.RUnlock()
+		if ok {
+			return append([]float32(nil), e.Embedding...), e.Source
+		}
+	}
+	return nil, ""
+}
+
+// SourceFingerprint is the lowercase hex SHA-256 of the embedder's model, its
+// output dimension and the exact text it is sent for doc: the first part of
+// EmbeddingFingerprint. It changes with the text, model or dimension.
+func (s *CellStore) SourceFingerprint(doc IndexEntry) string {
+	model := s.embedder.Model()
+	h := sha256.New()
+	// The model is length-prefixed and the dimension is digits, both closed by
+	// a NUL, and the text runs to the end: no model or text can make two
+	// different triples hash the same bytes.
+	fmt.Fprintf(h, "%d:%s\x00%d\x00", len(model), model, s.embedder.OutputDims())
+	_, _ = io.WriteString(h, s.embedder.inputText(cellEmbedText(doc)))
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 // FingerprintAnnotation is the MemoryCell annotation that records what the
 // cell's stored embedding (Spec.Embedding) was made from:
 // EmbeddingFingerprint of the cell's text and of that embedding. It is written
@@ -217,15 +249,8 @@ const FingerprintAnnotation = "xray.triageagent.dev/embedding-fingerprint"
 // replaced without the annotation is not taken as current. It detects a
 // mismatch, it does not authenticate the writer.
 func (s *CellStore) EmbeddingFingerprint(doc IndexEntry, embedding string) string {
-	model := s.embedder.Model()
-	h := sha256.New()
-	// The model is length-prefixed and the dimension is digits, both closed by
-	// a NUL, and the text runs to the end: no model or text can make two
-	// different triples hash the same bytes.
-	fmt.Fprintf(h, "%d:%s\x00%d\x00", len(model), model, s.embedder.OutputDims())
-	_, _ = io.WriteString(h, s.embedder.inputText(cellEmbedText(doc)))
 	vec := sha256.Sum256([]byte(embedding))
-	return hex.EncodeToString(h.Sum(nil)) + "." + hex.EncodeToString(vec[:8])
+	return s.SourceFingerprint(doc) + "." + hex.EncodeToString(vec[:8])
 }
 
 // SeedOrEmbed makes sure a cell is in the index. A cell whose stored embedding
@@ -265,7 +290,9 @@ func (s *CellStore) SeedOrEmbed(ctx context.Context, cell *memoryv1.MemoryCell, 
 	if err != nil {
 		// Only into a store whose dimension is known: a stale vector must not set
 		// it, or one from another model would lock the store to its shape.
-		if stale != nil && s.hasDim(len(stale)) && s.SeedFromEmbedding(doc, stale) {
+		// Its source is not known: a host exporting the cell must not take it
+		// for a vector of doc's text.
+		if stale != nil && s.hasDim(len(stale)) && s.seed(doc, stale, "") {
 			return "", fmt.Errorf("%w (the stored embedding is seeded until the cell can be embedded)", err)
 		}
 		return "", err

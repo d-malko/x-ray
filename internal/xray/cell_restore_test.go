@@ -3,6 +3,7 @@ package xray
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -112,4 +113,52 @@ func TestRestoreCellNoEmbed(t *testing.T) {
 		assert.Equal(t, []string{changedID}, rewritten)
 		assert.NotEqual(t, src.cells.Embedding(changedID), dst.cells.Embedding(changedID), "the changed cell has a new vector")
 	})
+}
+
+// A text change whose re-embed failed leaves the index holding the old text's
+// vector. Exporting it with the fingerprint of the new text would make the
+// restore seed the old vector as current; the cell goes out with no vector
+// instead, and the restore embeds the new text once.
+func TestExportSkipsStaleVector(t *testing.T) {
+	ctx := context.Background()
+	var down atomic.Bool
+	src, srcCalls := newGatewayStore(t, &down)
+	src.SetWriteDedup(false)
+
+	const text1, text2 = "the first text of the cell", "a rewritten second text"
+	res, errMsg := src.Upsert(ctx, "", "note", "public", "title", text1, "author", "", "", nil, nil)
+	require.Empty(t, errMsg)
+	id := res.ID
+	require.EqualValues(t, 1, srcCalls.Load(), "the first write embeds the cell")
+	require.NotEmpty(t, src.cells.Embedding(id))
+
+	down.Store(true)
+	_, errMsg = src.Upsert(ctx, id, "note", "public", "title", text2, "author", "", "", nil, nil)
+	require.Empty(t, errMsg, "a failed embed does not fail the write")
+	require.EqualValues(t, 2, srcCalls.Load(), "the second write asked the model, which failed")
+	got := src.Get(id)
+	require.NotNil(t, got)
+	require.Equal(t, text2, got.Content, "the store holds the new text")
+	require.NotEmpty(t, src.cells.Embedding(id), "while the index still holds the old text's vector")
+
+	cells := src.ExportCells()
+	require.Len(t, cells, 1)
+	cell := cells[0]
+	assert.Equal(t, text2, cell.Spec.Content)
+	assert.Empty(t, cell.Spec.Embedding, "a vector of another text is not exported")
+	assert.Empty(t, cell.Annotations[index.FingerprintAnnotation], "nor a fingerprint for it")
+
+	dst, dstCalls := newSemanticStore(t)
+	changed, err := dst.RestoreCell(ctx, &cell)
+	require.NoError(t, err)
+	assert.True(t, changed, "the restore embeds the cell and sets its vector")
+	assert.EqualValues(t, 1, dstCalls.Load(), "exactly one model call, for the new text")
+
+	ref, _ := newSemanticStore(t)
+	_, err = ref.RestoreCell(ctx, cells[0].DeepCopy())
+	require.NoError(t, err)
+	assert.Equal(t, ref.cells.Embedding(id), dst.cells.Embedding(id), "the vector is the new text's")
+	assert.NotEqual(t, src.cells.Embedding(id), dst.cells.Embedding(id), "not the old text's")
+	assert.Equal(t, dst.cells.EmbeddingFingerprint(entryOfCell(&cell), cell.Spec.Embedding),
+		cell.Annotations[index.FingerprintAnnotation], "the new vector carries its fingerprint")
 }

@@ -1277,7 +1277,10 @@ func (s *MemoryStore) Restore(ctx context.Context, it *MemoryItem) {
 // the store itself. A cell the vector index holds carries its vector in
 // Spec.Embedding and the FingerprintAnnotation of its text, so RestoreCell seeds
 // it back with no embedder call; a private, retired or never-embedded cell
-// carries neither and is embedded again if it becomes searchable.
+// carries neither and is embedded again if it becomes searchable. So does a
+// cell whose index vector was made from another text (its text changed and the
+// re-embed failed): its fingerprint would name the current text, and the
+// restore would seed the old text's vector as current.
 func (s *MemoryStore) ExportCells() []mcell.MemoryCell {
 	items := s.eng.AllItems()
 	out := make([]mcell.MemoryCell, 0, len(items))
@@ -1286,10 +1289,11 @@ func (s *MemoryStore) ExportCells() []mcell.MemoryCell {
 		cell.Name = cellResourceName(it.ID)
 		cell.Labels = map[string]string{"xray.triageagent.dev/managed": "true", cellsync.KindLabel: it.Kind}
 		if s.cells != nil {
-			if vec := s.cells.Embedding(it.ID); len(vec) > 0 {
+			doc := entryOfCell(&cell)
+			if vec, source := s.cells.EmbeddingOf(it.ID); len(vec) > 0 && source == s.cells.SourceFingerprint(doc) {
 				cell.Spec.Embedding = index.EncodeEmbedding(vec)
 				cell.Annotations = map[string]string{
-					index.FingerprintAnnotation: s.cells.EmbeddingFingerprint(entryOfCell(&cell), cell.Spec.Embedding),
+					index.FingerprintAnnotation: s.cells.EmbeddingFingerprint(doc, cell.Spec.Embedding),
 				}
 			}
 		}
