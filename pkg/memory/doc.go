@@ -26,5 +26,7 @@
 //
 // With no embedding endpoint search is by keyword and trigram only. With
 // WithFile the store loads the file on start and writes it after every change,
-// so memory survives a restart; without it memory lives until the process ends.
+// so memory survives a restart; WithStorePath does the same in a SQLite file
+// that keeps each item's vector, so a restart embeds nothing. Without either
+// memory lives until the process ends.
 package memory

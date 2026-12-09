@@ -25,6 +25,10 @@ type Store struct {
 	origin string
 	path   string
 	saveMu sync.Mutex
+	// cells is the SQLite cell file of WithStorePath; written holds the row
+	// names it has, so a save deletes the rows of items that are gone.
+	cells   *ixray.SQLiteCells
+	written map[string]struct{}
 }
 
 var _ xray.Memory = (*Store)(nil)
@@ -36,6 +40,7 @@ type config struct {
 	maxInputChars int
 	maxTokens     int
 	path          string
+	storePath     string
 	origin        string
 	dedup         bool
 	shaping       bool
@@ -68,6 +73,14 @@ func WithMaxInputTokens(n int) Option { return func(c *config) { c.maxTokens = n
 // permissions you would give the data (it is written 0600).
 func WithFile(path string) Option { return func(c *config) { c.path = path } }
 
+// WithStorePath keeps the store in a SQLite file (ADR-071, the local backend):
+// one row per item, the MemoryCell manifest with its vector and the
+// fingerprint of the text the vector was made from. On New every row is
+// restored; a row whose vector matches its text is searchable with no embedder
+// call, and one embedded again is written back. After every change, and on
+// Close, the store is written to the file. It cannot be combined with WithFile.
+func WithStorePath(path string) Option { return func(c *config) { c.storePath = path } }
+
 // WithOrigin sets who the program's writes are attributed to. The default is
 // xray.OriginDerived: written by a model. Use xray.OriginHuman for a store that
 // holds what a person told the agent, or xray.OriginObserved for facts the code
@@ -86,6 +99,9 @@ func New(ctx context.Context, opts ...Option) (*Store, error) {
 	cfg := config{origin: xray.OriginDerived, dedup: true, shaping: true, maxInputChars: 8192}
 	for _, o := range opts {
 		o(&cfg)
+	}
+	if cfg.path != "" && cfg.storePath != "" {
+		return nil, errors.New("memory: WithFile and WithStorePath are exclusive")
 	}
 	switch cfg.origin {
 	case xray.OriginObserved, xray.OriginDerived, xray.OriginHuman, xray.OriginVerified:
@@ -111,14 +127,85 @@ func New(ctx context.Context, opts ...Option) (*Store, error) {
 	m.SetRecallShaping(cfg.shaping)
 
 	s := &Store{m: m, origin: cfg.origin, path: cfg.path}
+	if cfg.storePath != "" {
+		if err := s.openCells(ctx, cfg.storePath); err != nil {
+			return nil, err
+		}
+		return s, nil
+	}
 	if err := s.load(ctx); err != nil {
 		return nil, err
 	}
 	return s, nil
 }
 
-// Close writes the file, if there is one. The store stays usable.
-func (s *Store) Close() error { return s.save() }
+// Close writes the file, if there is one. With WithFile the store stays usable;
+// with WithStorePath the SQLite file is closed and a later change fails to save.
+func (s *Store) Close() error {
+	err := s.save()
+	if s.cells != nil {
+		err = errors.Join(err, s.cells.Close())
+	}
+	return err
+}
+
+// openCells restores every cell of the SQLite file at path. A cell embedded
+// again (no vector, or one made from another text) is written back, so the
+// next start does not embed it. A failed embed keeps the item for keyword
+// search; the next start tries again.
+func (s *Store) openCells(ctx context.Context, path string) error {
+	if dir := filepath.Dir(path); dir != "." {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return fmt.Errorf("memory: %w", err)
+		}
+	}
+	cells, err := ixray.OpenSQLiteCells(path)
+	if err != nil {
+		return fmt.Errorf("memory: open %s: %w", path, err)
+	}
+	loaded, err := cells.Load(ctx)
+	if err != nil {
+		cells.Close()
+		return fmt.Errorf("memory: load %s: %w", path, err)
+	}
+	s.written = make(map[string]struct{}, len(loaded))
+	var reembedded []mcell.MemoryCell
+	for i := range loaded {
+		s.written[loaded[i].Name] = struct{}{}
+		if changed, _ := s.m.RestoreCell(ctx, &loaded[i]); changed {
+			reembedded = append(reembedded, loaded[i])
+		}
+	}
+	if len(reembedded) > 0 {
+		if err := cells.Apply(ctx, reembedded, nil); err != nil {
+			cells.Close()
+			return fmt.Errorf("memory: write %s: %w", path, err)
+		}
+	}
+	s.cells = cells
+	return nil
+}
+
+// saveCells writes every item to the SQLite file and deletes the rows of items
+// that are gone, in one transaction. The caller holds saveMu.
+func (s *Store) saveCells() error {
+	cells := s.m.ExportCells()
+	names := make(map[string]struct{}, len(cells))
+	for _, cell := range cells {
+		names[cell.Name] = struct{}{}
+	}
+	var gone []string
+	for name := range s.written {
+		if _, ok := names[name]; !ok {
+			gone = append(gone, name)
+		}
+	}
+	if err := s.cells.Apply(context.Background(), cells, gone); err != nil {
+		return fmt.Errorf("memory: write cells: %w", err)
+	}
+	s.written = names
+	return nil
+}
 
 func (s *Store) load(ctx context.Context) error {
 	if s.path == "" {
@@ -143,6 +230,11 @@ func (s *Store) load(ctx context.Context) error {
 
 // save writes the file atomically: a crash leaves the previous file intact.
 func (s *Store) save() error {
+	if s.cells != nil {
+		s.saveMu.Lock()
+		defer s.saveMu.Unlock()
+		return s.saveCells()
+	}
 	if s.path == "" {
 		return nil
 	}
