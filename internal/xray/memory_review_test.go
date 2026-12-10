@@ -73,7 +73,7 @@ func TestRefute_DoesNotSnapshotTheWholeStore(t *testing.T) {
 	for i := range 3000 {
 		upsertItem(t, s, fmt.Sprintf("n-%d", i), "note", "public", fmt.Sprintf("Note %d", i), fmt.Sprintf("body of note %d", i), "", nil)
 	}
-	res, msg := s.Upsert(context.Background(), "wrong", "hypothesis", "public", "Wrong theory", "the moon causes outages", "", "", "", nil, nil, withStaleAfter(time.Now().Add(time.Hour)))
+	res, msg := s.Upsert(context.Background(), "wrong", "hypothesis", "public", "Wrong theory", "the moon causes outages", "", "", "", nil, nil, WithStaleAfter(time.Now().Add(time.Hour)))
 	require.Empty(t, msg)
 
 	var before, after runtime.MemStats

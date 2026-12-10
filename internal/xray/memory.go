@@ -468,10 +468,10 @@ type upsertOpts struct {
 	staleAfter   *time.Time
 }
 
-// withStaleAfter sets the item's deadline explicitly: on a create it wins over
+// WithStaleAfter sets the item's deadline explicitly: on a create it wins over
 // the per-kind default, on an update it renews the deadline. Without it an
 // update leaves the stored deadline as it is.
-func withStaleAfter(t time.Time) UpsertOption {
+func WithStaleAfter(t time.Time) UpsertOption {
 	return func(o *upsertOpts) { o.staleAfter = &t }
 }
 
@@ -704,6 +704,14 @@ func (s *MemoryStore) retired(it memstore.Item) {
 		_ = s.cells.Delete(context.Background(), it.ID)
 	}
 	s.publishDelete(it)
+}
+
+// AddLink appends a typed link from the cell fromID to another cell. It returns
+// false when memstore.Store.AddLink refuses it: no such cell, an empty target, a
+// self-link, a relation outside the closed set, or the cell is at its link cap
+// and the link does not out-weigh the weakest one.
+func (s *MemoryStore) AddLink(fromID string, link mcell.ThoughtLink) bool {
+	return s.eng.AddLink(fromID, link)
 }
 
 // Expire retires a cell without a verdict on it: it is out of date, not wrong

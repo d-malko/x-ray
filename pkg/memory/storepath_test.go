@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -278,4 +279,44 @@ func TestStorePathDeltaWrite(t *testing.T) {
 		_, err := again.Get(ctx, w.ID)
 		assert.NoError(t, err, w.ID)
 	}
+}
+
+// UpsertWith sets a deadline and links on write: an item past its deadline
+// leaves search, a link shows on the item, an unknown relation refuses the
+// write, and deadline and links survive a restart on the store file.
+func TestStore_UpsertWithDeadlineAndLinks(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "memory.db")
+	s := newStore(t, memory.WithStorePath(path))
+	pattern := func(id, content string) xray.Write {
+		return xray.Write{ID: id, Kind: xray.KindOperationalPattern, Scope: xray.ScopePublic, Title: id, Content: content}
+	}
+	past := time.Now().Add(-time.Hour)
+	future := time.Now().Add(240 * time.Hour).Truncate(time.Second)
+
+	_, err := s.UpsertWith(ctx, pattern("gone", "deploy freeze on friday afternoon"), memory.StaleAfter(past))
+	require.NoError(t, err)
+	link := xray.Link{ToID: "gone", Relation: "caused_by", Weight: 1}
+	_, err = s.UpsertWith(ctx, pattern("kept", "deploy freeze lifted on friday morning"), memory.StaleAfter(future), memory.LinkTo(link))
+	require.NoError(t, err)
+	_, err = s.UpsertWith(ctx, pattern("bad", "deploy freeze"), memory.LinkTo(xray.Link{ToID: "kept", Relation: "because"}))
+	require.Error(t, err, "a relation outside the closed set refuses the write")
+	_, err = s.Get(ctx, "bad")
+	require.True(t, xray.IsNotFound(err), "a refused write leaves no item: %v", err)
+
+	assertDeadlineAndLink := func(t *testing.T, s *memory.Store) {
+		t.Helper()
+		assert.Equal(t, []string{"kept"}, searchIDs(t, s, "deploy freeze friday"), "the item past its deadline is not found")
+		kept, err := s.Get(ctx, "kept")
+		require.NoError(t, err)
+		require.NotNil(t, kept.StaleAfter)
+		assert.True(t, kept.StaleAfter.Equal(future), "deadline %v, want %v", kept.StaleAfter, future)
+		require.Len(t, kept.Links, 1)
+		assert.Equal(t, "gone", kept.Links[0].ToID)
+		assert.Equal(t, "caused_by", kept.Links[0].Relation)
+	}
+	assertDeadlineAndLink(t, s)
+	require.NoError(t, s.Close())
+
+	assertDeadlineAndLink(t, newStore(t, memory.WithStorePath(path)))
 }

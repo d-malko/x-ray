@@ -470,22 +470,79 @@ func checkWrite(tool string, w xray.Write) error {
 // Upsert creates an item, or updates the one named by w.ID. A write that
 // restates a fact already held comes back with Status "merged".
 func (s *Store) Upsert(ctx context.Context, w xray.Write) (*xray.WriteResult, error) {
+	return s.UpsertWith(ctx, w)
+}
+
+// WriteOption sets what a write carries beyond xray.Write: a deadline and
+// links. The in-process store honours them; the xray.Memory interface does not
+// name them, so a remote xray.Client has no counterpart.
+type WriteOption func(*writeOptions)
+
+type writeOptions struct {
+	staleAfter *time.Time
+	links      []xray.Link
+}
+
+// StaleAfter sets the item's deadline: past it the item leaves search. On a
+// create it wins over the per-kind default (a hypothesis a day, an unknown a
+// week); on an update it renews the deadline. Without it an update keeps the
+// deadline the item has.
+func StaleAfter(t time.Time) WriteOption {
+	return func(o *writeOptions) { o.staleAfter = &t }
+}
+
+// LinkTo adds a typed link from the written item to the item link.ToID.
+// link.Relation is one of memstore.ValidThoughtLinkRelationsOrdered. A link with
+// the same target and relation as one the item has replaces it; links already
+// on the item stay.
+func LinkTo(link xray.Link) WriteOption {
+	return func(o *writeOptions) { o.links = append(o.links, link) }
+}
+
+// UpsertWith is Upsert with a deadline and links. A link with an empty target,
+// an unknown relation or pointing at the item itself refuses the whole write;
+// a link the item has no room for (memstore.MaxModelLinks) is refused after the
+// item is written, and the error says so.
+func (s *Store) UpsertWith(ctx context.Context, w xray.Write, opts ...WriteOption) (*xray.WriteResult, error) {
 	if err := checkWrite("upsert_memory", w); err != nil {
 		return nil, err
 	}
-	var opts []ixray.UpsertOption
-	if w.EvidenceRefs != nil {
-		opts = append(opts, ixray.WithEvidenceRefs(w.EvidenceRefs))
+	var o writeOptions
+	for _, opt := range opts {
+		opt(&o)
 	}
-	res, errMsg := s.m.Upsert(s.ctx(ctx), w.ID, w.Kind, w.Scope, w.Title, w.Content, w.Subject, w.Confidence, w.EventDate, dataFor(s, w), w.Tags, opts...)
+	for _, l := range o.links {
+		if msg := memstore.ThoughtLinkRejection(w.ID, thoughtLink(l)); msg != "" {
+			return nil, refuse("upsert_memory", msg)
+		}
+	}
+	var upsertOpts []ixray.UpsertOption
+	if w.EvidenceRefs != nil {
+		upsertOpts = append(upsertOpts, ixray.WithEvidenceRefs(w.EvidenceRefs))
+	}
+	if o.staleAfter != nil {
+		upsertOpts = append(upsertOpts, ixray.WithStaleAfter(*o.staleAfter))
+	}
+	res, errMsg := s.m.Upsert(s.ctx(ctx), w.ID, w.Kind, w.Scope, w.Title, w.Content, w.Subject, w.Confidence, w.EventDate, dataFor(s, w), w.Tags, upsertOpts...)
 	if errMsg != "" {
 		return nil, refuse("upsert_memory", errMsg)
+	}
+	var linkErr error
+	for _, l := range o.links {
+		if !s.m.AddLink(res.ID, thoughtLink(l)) {
+			linkErr = refuse("upsert_memory", fmt.Sprintf("item %s written, but its link to %s (%s) was refused", res.ID, l.ToID, l.Relation))
+			break
+		}
 	}
 	out := &xray.WriteResult{ID: res.ID, Kind: w.Kind, Status: res.Status, Title: w.Title}
 	if res.Status == "merged" {
 		out.MergedInto = res.ID
 	}
-	return out, s.save()
+	return out, errors.Join(linkErr, s.save())
+}
+
+func thoughtLink(l xray.Link) mcell.ThoughtLink {
+	return mcell.ThoughtLink{ToID: l.ToID, Relation: l.Relation, Weight: l.Weight, EvidenceRefs: l.EvidenceRefs}
 }
 
 // Delete removes an item. A private item needs its subject.

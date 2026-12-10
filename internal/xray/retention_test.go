@@ -173,7 +173,7 @@ func TestUpsert_DefaultTTLStampedOnCreate(t *testing.T) {
 func TestUpsert_ExplicitStaleAfterOnCreateRespected(t *testing.T) {
 	s := newTestStore()
 	explicit := time.Now().Add(6 * time.Hour)
-	res, errMsg := s.Upsert(context.Background(), "", "event", "public", "T", "C", "", "", "", nil, nil, withStaleAfter(explicit))
+	res, errMsg := s.Upsert(context.Background(), "", "event", "public", "T", "C", "", "", "", nil, nil, WithStaleAfter(explicit))
 	require.Empty(t, errMsg)
 	require.NotNil(t, res.Item.StaleAfter)
 	assert.WithinDuration(t, explicit, *res.Item.StaleAfter, time.Second, "an explicit deadline wins over the per-kind default")
@@ -193,7 +193,7 @@ func TestUpsert_UpdateDoesNotRestampStaleAfter(t *testing.T) {
 	assert.WithinDuration(t, original, *updated.Item.StaleAfter, time.Second, "an update without a deadline must not restamp")
 
 	renewal := time.Now().Add(365 * 24 * time.Hour)
-	renewed, errMsg := s.Upsert(ctx, created.ID, "event", "public", "T", "v3", "", "", "", nil, nil, withStaleAfter(renewal))
+	renewed, errMsg := s.Upsert(ctx, created.ID, "event", "public", "T", "v3", "", "", "", nil, nil, WithStaleAfter(renewal))
 	require.Empty(t, errMsg)
 	require.NotNil(t, renewed.Item.StaleAfter)
 	assert.WithinDuration(t, renewal, *renewed.Item.StaleAfter, time.Second, "an explicit deadline on an update renews it")
