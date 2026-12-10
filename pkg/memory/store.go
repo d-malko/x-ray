@@ -2,6 +2,7 @@ package memory
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,10 +26,11 @@ type Store struct {
 	origin string
 	path   string
 	saveMu sync.Mutex
-	// cells is the SQLite cell file of WithStorePath; written holds the row
-	// names it has, so a save deletes the rows of items that are gone.
+	// cells is the SQLite cell file of WithStorePath; written holds, per row
+	// name it has, the digest of the cell last written there, so a save writes
+	// only the cells that changed and deletes the rows of items that are gone.
 	cells   *ixray.SQLiteCells
-	written map[string]struct{}
+	written map[string]cellDigest
 	// unembedded and restoreErr are what New could not embed when it restored
 	// the file: the item IDs and the first error. See RestoreFailures.
 	unembedded []string
@@ -172,10 +174,13 @@ func (s *Store) openCells(ctx context.Context, path string) error {
 		cells.Close()
 		return fmt.Errorf("memory: load %s: %w", path, err)
 	}
-	s.written = make(map[string]struct{}, len(loaded))
+	// A row's digest is that of the cell as the store exports it after the
+	// restore, not of the row: the first save then writes only what changes
+	// from here. A row no item exports keeps a zero digest and is deleted.
+	s.written = make(map[string]cellDigest, len(loaded))
 	var reembedded []mcell.MemoryCell
 	for i := range loaded {
-		s.written[loaded[i].Name] = struct{}{}
+		s.written[loaded[i].Name] = cellDigest{}
 		changed, err := s.m.RestoreCell(ctx, &loaded[i])
 		if err != nil {
 			s.unembedded = append(s.unembedded, loaded[i].Spec.ID)
@@ -193,8 +198,31 @@ func (s *Store) openCells(ctx context.Context, path string) error {
 			return fmt.Errorf("memory: write %s: %w", path, err)
 		}
 	}
+	for _, cell := range s.m.ExportCells() {
+		if _, ok := s.written[cell.Name]; !ok {
+			continue // not in the file: the first save writes it
+		}
+		d, err := digestOf(&cell)
+		if err != nil {
+			cells.Close()
+			return err
+		}
+		s.written[cell.Name] = d
+	}
 	s.cells = cells
 	return nil
+}
+
+// cellDigest is the SHA-256 of a cell's JSON manifest: equal digests mean the
+// row already holds the cell, vector and fingerprint included.
+type cellDigest [sha256.Size]byte
+
+func digestOf(cell *mcell.MemoryCell) (cellDigest, error) {
+	raw, err := json.Marshal(cell)
+	if err != nil {
+		return cellDigest{}, fmt.Errorf("memory: encode cell %s: %w", cell.Name, err)
+	}
+	return sha256.Sum256(raw), nil
 }
 
 // RestoreFailures reports the items New restored from the WithStorePath file
@@ -206,24 +234,37 @@ func (s *Store) RestoreFailures() (ids []string, err error) {
 	return append([]string(nil), s.unembedded...), s.restoreErr
 }
 
-// saveCells writes every item to the SQLite file and deletes the rows of items
-// that are gone, in one transaction. The caller holds saveMu.
+// saveCells writes the items that changed since the last write (new ones, and
+// ones whose manifest, vector included, differs) and deletes the rows of items
+// that are gone, in one transaction. A failed write keeps the previous digests,
+// so the next save tries the same cells again. The caller holds saveMu.
 func (s *Store) saveCells() error {
-	cells := s.m.ExportCells()
-	names := make(map[string]struct{}, len(cells))
-	for _, cell := range cells {
-		names[cell.Name] = struct{}{}
+	all := s.m.ExportCells()
+	next := make(map[string]cellDigest, len(all))
+	var changed []mcell.MemoryCell
+	for i := range all {
+		d, err := digestOf(&all[i])
+		if err != nil {
+			return err
+		}
+		next[all[i].Name] = d
+		if prev, ok := s.written[all[i].Name]; !ok || prev != d {
+			changed = append(changed, all[i])
+		}
 	}
 	var gone []string
 	for name := range s.written {
-		if _, ok := names[name]; !ok {
+		if _, ok := next[name]; !ok {
 			gone = append(gone, name)
 		}
 	}
-	if err := s.cells.Apply(context.Background(), cells, gone); err != nil {
+	if len(changed) == 0 && len(gone) == 0 {
+		return nil
+	}
+	if err := s.cells.Apply(context.Background(), changed, gone); err != nil {
 		return fmt.Errorf("memory: write cells: %w", err)
 	}
-	s.written = names
+	s.written = next
 	return nil
 }
 

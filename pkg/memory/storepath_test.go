@@ -2,6 +2,7 @@ package memory_test
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	_ "modernc.org/sqlite"
 
 	"github.com/triageagent-dev/x-ray/v2/pkg/memory"
 	"github.com/triageagent-dev/x-ray/v2/pkg/xray"
@@ -195,4 +197,85 @@ func TestStorePathEmbedFailureReported(t *testing.T) {
 	ids, err = up.RestoreFailures()
 	assert.Empty(t, ids)
 	assert.NoError(t, err)
+}
+
+// rowWrites counts the writes to the cells table of the store file at path,
+// as triggers record them: the rows a save inserted, updated and deleted.
+type rowWrites struct{ db *sql.DB }
+
+func watchRowWrites(t *testing.T, path string) *rowWrites {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(5000)")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	_, err = db.Exec(`
+		CREATE TABLE row_writes (op TEXT NOT NULL, name TEXT NOT NULL);
+		CREATE TRIGGER cells_ins AFTER INSERT ON cells BEGIN INSERT INTO row_writes VALUES ('insert', NEW.name); END;
+		CREATE TRIGGER cells_upd AFTER UPDATE ON cells BEGIN INSERT INTO row_writes VALUES ('update', NEW.name); END;
+		CREATE TRIGGER cells_del AFTER DELETE ON cells BEGIN INSERT INTO row_writes VALUES ('delete', OLD.name); END;`)
+	require.NoError(t, err)
+	return &rowWrites{db: db}
+}
+
+// take returns the writes recorded since the last take, as "op name", and
+// forgets them.
+func (w *rowWrites) take(t *testing.T) []string {
+	t.Helper()
+	rows, err := w.db.Query(`SELECT op, name FROM row_writes ORDER BY rowid`)
+	require.NoError(t, err)
+	var out []string
+	for rows.Next() {
+		var op, name string
+		require.NoError(t, rows.Scan(&op, &name))
+		out = append(out, op+" "+name)
+	}
+	require.NoError(t, rows.Err())
+	require.NoError(t, rows.Close())
+	_, err = w.db.Exec(`DELETE FROM row_writes`)
+	require.NoError(t, err)
+	return out
+}
+
+// A save writes only what changed: an edit of one item rewrites one row, a
+// delete removes one row, and a start or a close with nothing changed writes
+// none. A restart then has every item, and embeds nothing.
+func TestStorePathDeltaWrite(t *testing.T) {
+	ctx := context.Background()
+	var calls int
+	path, endpoint := filledStorePath(t, &calls)
+	writes := watchRowWrites(t, path)
+
+	s := newStore(t, memory.WithEmbeddings(endpoint, "fake", 16), memory.WithStorePath(path))
+	assert.Empty(t, writes.take(t), "a start with every vector current")
+
+	edit := storePathWrites()[2]
+	edit.Content = "production deploys stop on thursday evening"
+	_, err := s.Upsert(ctx, edit)
+	require.NoError(t, err)
+	edited := writes.take(t)
+	require.Len(t, edited, 1, "an edit of one item: %v", edited)
+	assert.Contains(t, edited[0], "update ")
+
+	require.NoError(t, s.Delete(ctx, "item-0"))
+	deleted := writes.take(t)
+	require.Len(t, deleted, 1, "a delete of one item: %v", deleted)
+	assert.Contains(t, deleted[0], "delete ")
+
+	require.NoError(t, s.Close())
+	assert.Empty(t, writes.take(t), "a close with nothing changed")
+
+	calls = 0
+	again := newStore(t, memory.WithEmbeddings(endpoint, "fake", 16), memory.WithStorePath(path))
+	t.Cleanup(func() { _ = again.Close() })
+	assert.Equal(t, 0, calls, "the restart embedded an item")
+	sum, err := again.Summary(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, len(storePathWrites())-1, sum.Total)
+	got, err := again.Get(ctx, edit.ID)
+	require.NoError(t, err)
+	assert.Equal(t, edit.Content, got.Content)
+	for _, w := range storePathWrites()[1:] {
+		_, err := again.Get(ctx, w.ID)
+		assert.NoError(t, err, w.ID)
+	}
 }
