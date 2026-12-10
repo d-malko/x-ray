@@ -1310,6 +1310,9 @@ func (s *MemoryStore) ExportCells() []mcell.MemoryCell {
 	return out
 }
 
+// CellIndex is the store's cell index, nil without an embedder.
+func (s *MemoryStore) CellIndex() *index.CellStore { return s.cells }
+
 // RestoreCell puts back a cell ExportCells returned: the item as the cell holds
 // it, and, for an active cell that a startup seed would index
 // (cellsync.ShouldSeed), its vector. The vector is the cell's own when its

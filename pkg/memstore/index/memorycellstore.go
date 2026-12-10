@@ -99,7 +99,12 @@ type subjectIndex struct {
 	// rebuilds counts the graph rebuilds freshen has run, so a test can pin that
 	// a delete storm costs one.
 	rebuilds int
+	// inserts counts the vectors inserted into the graph, rebuilds included
+	// (CellStore.GraphInserts).
+	inserts int
 }
+
+type hnswGraph = hnsw.HNSW[cellNodeEmbedding]
 
 func newSubjectIndex() *subjectIndex {
 	return &subjectIndex{entries: make(map[string]cellEntry), index: newGraph()}
@@ -135,9 +140,11 @@ func (s *subjectIndex) freshen() {
 	s.mu.Unlock()
 
 	g := newGraph()
+	inserted := 0
 	for id, emb := range snapshot {
 		if len(emb) > 0 {
 			g.Insert(cellNodeEmbedding{Key: id, Vec: vector.F32(emb)})
+			inserted++
 		}
 	}
 
@@ -148,10 +155,12 @@ func (s *subjectIndex) freshen() {
 		}
 		if len(e.Embedding) > 0 {
 			g.Insert(cellNodeEmbedding{Key: id, Vec: vector.F32(e.Embedding)})
+			inserted++
 		}
 	}
 	s.index = g
 	s.rebuilds++
+	s.inserts += inserted
 	s.mu.Unlock()
 }
 
@@ -162,10 +171,18 @@ func (s *subjectIndex) insert(doc IndexEntry, embedding []float32) {
 // insertFrom is insert with the SourceFingerprint of the text embedding was
 // made from (cellEntry.Source).
 func (s *subjectIndex) insertFrom(doc IndexEntry, embedding []float32, source string) {
+	s.insertInto(doc, embedding, source, false)
+}
+
+// insertInto is insertFrom that, when deferGraph is set, leaves the graph alone
+// and marks it for a rebuild (CellStore.DeferGraphs).
+func (s *subjectIndex) insertInto(doc IndexEntry, embedding []float32, source string, deferGraph bool) {
 	s.mu.Lock()
 	old, ok := s.entries[doc.ID]
 	s.entries[doc.ID] = cellEntry{Cell: doc, Embedding: embedding, Source: source}
 	switch {
+	case deferGraph:
+		s.dirty = true
 	case ok && sameVector(old.Embedding, embedding):
 		// Re-seeding an unchanged cell (every reconcile does) refreshes the entry
 		// and leaves the graph alone. The graph has no key dedupe: it folds an
@@ -177,8 +194,10 @@ func (s *subjectIndex) insertFrom(doc IndexEntry, embedding []float32, source st
 		// rebuilds it away.
 		s.dirty = true
 		s.index.Insert(cellNodeEmbedding{Key: doc.ID, Vec: vector.F32(embedding)})
+		s.inserts++
 	default:
 		s.index.Insert(cellNodeEmbedding{Key: doc.ID, Vec: vector.F32(embedding)})
+		s.inserts++
 	}
 	s.mu.Unlock()
 }
@@ -325,6 +344,13 @@ type CellStore struct {
 	// dimension when known, else the first vector inserted or seeded. 0 means
 	// not yet known. Guarded by mu.
 	dim int
+
+	// deferGraphs is set between DeferGraphs and FinishGraphs: inserts fill the
+	// entries and leave the graphs to FinishGraphs. graphsWritten is the
+	// combined fingerprint of the graph file last read or written
+	// (WriteGraphs). Both guarded by mu.
+	deferGraphs   bool
+	graphsWritten [32]byte
 }
 
 // NewCellStore creates an empty CellStore.
@@ -546,7 +572,10 @@ func (s *CellStore) put(doc IndexEntry, embedding []float32, source string) {
 			idx.remove(doc.ID)
 		}
 	}
-	target.insertFrom(doc, embedding, source)
+	s.mu.RLock()
+	deferGraph := s.deferGraphs
+	s.mu.RUnlock()
+	target.insertInto(doc, embedding, source, deferGraph)
 }
 
 // Search returns the top-k results across every subject's index. An optional

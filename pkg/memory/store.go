@@ -31,6 +31,9 @@ type Store struct {
 	// only the cells that changed and deletes the rows of items that are gone.
 	cells   *ixray.SQLiteCells
 	written map[string]cellDigest
+	// graphPath is the graph file beside the cell file (GraphFile), empty
+	// without WithStorePath or without an embedder.
+	graphPath string
 	// unembedded and restoreErr are what New could not embed when it restored
 	// the file: the item IDs and the first error. See RestoreFailures.
 	unembedded []string
@@ -85,6 +88,12 @@ func WithFile(path string) Option { return func(c *config) { c.path = path } }
 // restored; a row whose vector matches its text is searchable with no embedder
 // call, and one embedded again is written back. After every change, and on
 // Close, the store is written to the file. It cannot be combined with WithFile.
+//
+// With WithEmbeddings the search graphs are kept too, in GraphFile(path): New
+// reads a subject's graph when its fingerprint (each cell's id and vector)
+// matches the restored cells, and builds it otherwise. A missing, damaged or
+// foreign graph file is not an error. The file is written by New when it built
+// a graph, and by Close when the cells' vectors changed since.
 func WithStorePath(path string) Option { return func(c *config) { c.storePath = path } }
 
 // WithOrigin sets who the program's writes are attributed to. The default is
@@ -149,6 +158,11 @@ func New(ctx context.Context, opts ...Option) (*Store, error) {
 // with WithStorePath the SQLite file is closed and a later change fails to save.
 func (s *Store) Close() error {
 	err := s.save()
+	if s.graphPath != "" {
+		if _, gerr := s.m.CellIndex().WriteGraphs(s.graphPath); gerr != nil {
+			err = errors.Join(err, fmt.Errorf("memory: write %s: %w", s.graphPath, gerr))
+		}
+	}
 	if s.cells != nil {
 		err = errors.Join(err, s.cells.Close())
 	}
@@ -178,6 +192,10 @@ func (s *Store) openCells(ctx context.Context, path string) error {
 	// restore, not of the row: the first save then writes only what changes
 	// from here. A row no item exports keeps a zero digest and is deleted.
 	s.written = make(map[string]cellDigest, len(loaded))
+	graphs := s.m.CellIndex()
+	if graphs != nil {
+		graphs.DeferGraphs()
+	}
 	var reembedded []mcell.MemoryCell
 	for i := range loaded {
 		s.written[loaded[i].Name] = cellDigest{}
@@ -190,6 +208,16 @@ func (s *Store) openCells(ctx context.Context, path string) error {
 		}
 		if changed {
 			reembedded = append(reembedded, loaded[i])
+		}
+	}
+	if graphs != nil {
+		s.graphPath = GraphFile(path)
+		saved, _ := index.ReadGraphs(s.graphPath) // unreadable: every graph is built
+		if _, built := graphs.FinishGraphs(saved); built > 0 {
+			// Written now, not only on Close, so a process that never closes
+			// still leaves the graphs for the next start. A failed write costs
+			// that start a build, nothing else.
+			_, _ = graphs.WriteGraphs(s.graphPath)
 		}
 	}
 	if len(reembedded) > 0 {
@@ -212,6 +240,10 @@ func (s *Store) openCells(ctx context.Context, path string) error {
 	s.cells = cells
 	return nil
 }
+
+// GraphFile is where a store kept at path by WithStorePath keeps its search
+// graphs: path with ".hnsw" appended.
+func GraphFile(path string) string { return path + ".hnsw" }
 
 // cellDigest is the SHA-256 of a cell's JSON manifest: equal digests mean the
 // row already holds the cell, vector and fingerprint included.
