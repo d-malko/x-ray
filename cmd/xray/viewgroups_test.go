@@ -95,7 +95,7 @@ func TestViewGroupsPutCellsInTheirProjectLive(t *testing.T) {
 		human = append(human, cell(fmt.Sprintf("h-p%d", i), "journal", "ev-p"))
 	}
 	link("h-s0", "arduino")
-	link("h-s1", "unknown") // "unknown" is no project: falls back, finds nothing
+	link("h-s1", "unknown") // carried without a project, too few for a group of its own
 	human = append(human, cell("h-s0", "journal", "ev-none"), cell("h-s1", "journal", "ev-none"))
 	// Agent: 40 by the Claude project directory of an expedition; one stale.
 	var agent []mcell.MemoryCell
@@ -160,4 +160,57 @@ func TestViewGroupsPutCellsInTheirProjectLive(t *testing.T) {
 	require.Eventually(t, func() bool { return len(tagOf(mem, "a-new")) == 1 && tagOf(mem, "a-new")[0] == "agent:прочее" },
 		3*time.Second, 10*time.Millisecond, "a later link mark moves the cell")
 	assert.Equal(t, []string{"agent:cairn-camp"}, tagOf(mem, "a-e0"), "cells whose mark did not change stay")
+}
+
+// A cell carried with the project mark "unknown" has a group of its own when
+// nothing else names its project; a cell with no mark at all stays unknown.
+func TestViewGroupsSetCarriedCellsApart(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	link := linksFile(t, root)
+	journalFile(t, root, "polygon", "ev-p")
+
+	var human []mcell.MemoryCell
+	for i := 0; i < 40; i++ {
+		carried := fmt.Sprintf("h-u%d", i)
+		link(carried, "unknown")
+		human = append(human, cell(carried, "journal", "ev-none"))
+		human = append(human, cell(fmt.Sprintf("h-n%d", i), "journal", "ev-none"))
+	}
+	link("h-j", "unknown") // its journal event still names the project
+	link("h-r", "polygon")
+	link("h-r", "unknown") // a later "unknown" does not take the project away
+	human = append(human, cell("h-j", "journal", "ev-p"), cell("h-r", "journal", "ev-none"))
+
+	humanPath := filepath.Join(root, "knowledge.human.db")
+	cellsFile(t, humanPath, human...)
+	args := []viewStoreArg{parseViewStore("human=" + humanPath)}
+	g, err := openViewGroups(ctx, root, args)
+	require.NoError(t, err)
+	defer g.Close()
+
+	var labels []string
+	for _, c := range g.Categories() {
+		labels = append(labels, c.Label+" "+c.Tag)
+	}
+	assert.ElementsMatch(t, []string{
+		"Слово владельца · без проекта (перенос) own:без проекта (перенос)",
+		"Слово владельца · неизвестно own:неизвестно",
+		"Слово владельца · прочее own:прочее",
+	}, labels)
+
+	mem := xray.NewMemoryStore()
+	mem.SetWriteDedup(false)
+	vs, _, err := xray.OpenViewStore(ctx, humanPath, mem, g.Shape("human"))
+	require.NoError(t, err)
+	defer vs.Close()
+	assert.Equal(t, []string{"own:без проекта (перенос)"}, tagOf(mem, "h-u0"))
+	assert.Equal(t, []string{"own:неизвестно"}, tagOf(mem, "h-n0"))
+	for _, id := range []string{"h-j", "h-r"} {
+		c := cell(id, "journal", "ev-p")
+		if id == "h-r" {
+			c = cell(id, "journal", "ev-none")
+		}
+		assert.Equal(t, "polygon", g.projectOf("human", &c.Spec), id)
+	}
 }
