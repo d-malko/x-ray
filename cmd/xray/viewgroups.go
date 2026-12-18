@@ -64,6 +64,11 @@ var viewPalette = []string{"#4ade80", "#38bdf8", "#fb923c", "#a78bfa", "#f472b6"
 const (
 	viewOther   = "прочее"
 	viewUnknown = "неизвестно"
+	// viewCarried holds the cells cairn carried over with the project mark
+	// "unknown": their journal events were gone, so no project could be found.
+	viewCarried = "без проекта (перенос)"
+	// linkUnknown is the project mark of such a carried cell.
+	linkUnknown = "unknown"
 )
 
 // viewStoreArg is one --view-store value: a file and, with --view-projects,
@@ -121,8 +126,8 @@ func openViewGroups(ctx context.Context, root string, stores []viewStoreArg) (*v
 }
 
 // readLinks reads every project mark of a knowledge id and returns the ids
-// whose project changed since the last read. A later mark wins; "unknown" is
-// no project.
+// whose project changed since the last read. A later mark wins, but "unknown"
+// never replaces a project: it is kept only for an id with no other mark.
 func (g *viewGroups) readLinks(ctx context.Context) (map[string]bool, error) {
 	conn, err := g.links.Conn(ctx)
 	if err != nil {
@@ -145,7 +150,10 @@ func (g *viewGroups) readLinks(ctx context.Context) (map[string]bool, error) {
 		if err := rows.Scan(&id, &project); err != nil {
 			return nil, fmt.Errorf("view projects: links: %w", err)
 		}
-		if project != "" && project != "unknown" {
+		switch _, known := next[id]; {
+		case project == "":
+		case project == linkUnknown && known:
+		default:
 			next[id] = project
 		}
 	}
@@ -294,7 +302,7 @@ func (g *viewGroups) projectOf(layer string, spec *mcell.MemoryCellSpec) string 
 	g.mu.Lock()
 	p, ok := g.project[spec.ID]
 	g.mu.Unlock()
-	if ok {
+	if ok && p != linkUnknown {
 		return p
 	}
 	for _, raw := range spec.EvidenceRefs {
@@ -320,6 +328,9 @@ func (g *viewGroups) projectOf(layer string, spec *mcell.MemoryCellSpec) string 
 			}
 			return d
 		}
+	}
+	if p == linkUnknown {
+		return viewCarried
 	}
 	return viewUnknown
 }
