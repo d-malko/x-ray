@@ -12,6 +12,7 @@ import { fetchMemorySummary, fetchMemorySearch, subscribeMemoryEvents, type Memo
 import { cn } from "@/lib/utils"
 import { fireOptogenetic, GRAPH_LAYER_CLASS } from "@/lib/opto"
 import { categoryOf as catOf, categoryKey as catKey, GRAPH_NODES_PER_KIND, type Category } from "@/lib/category-config"
+import { countFont, estimateEm, placeLabels, sectorWidths, type LabelRequest, type MeasureEm } from "@/lib/label-layout"
 
 // Graph placement/color/label come from the UI category, resolved by (kind,
 // tag). Items group and lay out by category id, so Projects and Team (which
@@ -60,7 +61,12 @@ function itemSeeds(items: MemoryItemSummary[], width: number, height: number): [
   const byCat: Record<string, MemoryItemSummary[]> = {}
   for (const item of items) { const k = catKey(item); byCat[k] ??= []; byCat[k].push(item) }
 
-  const arcSlice = Math.PI / 3  // 60° sector per category (matches the 60°-spaced angles)
+  // Each category spreads over at most 60°, narrowed to the distance to its
+  // nearest neighbour on the same ring (cairn has ~11 groups on a half circle).
+  const sectors = sectorWidths(Object.entries(byCat).map(([id, its]) => {
+    const cat = catOf(its[0])
+    return { id, angle: cat.angle, tier: cat.tier }
+  }))
 
   return items.map((item) => {
     const cat = catOf(item)
@@ -71,6 +77,7 @@ function itemSeeds(items: MemoryItemSummary[], width: number, height: number): [
     const n = catItems.length
     const itemIdx = catItems.indexOf(item)
     const baseAngle = cat.angle
+    const arcSlice = sectors.get(catKey(item)) ?? Math.PI / 3
     const spread = n === 1 ? 0 : (itemIdx / (n - 1) - 0.5) * arcSlice * 0.80
     const angle = baseAngle + spread + (lcg(h + 7) - 0.5) * 0.08
     return [
@@ -610,8 +617,9 @@ export function MemoryGraph({ className, query, highlightIds, hitKinds, hitTags,
       catGroups[cat.id].items.push(item)
       catGroups[cat.id].indices.push(i)
     })
+    const labelRequests: LabelRequest[] = []
+    const labelDraws: { cat: Category; label: string; count: number }[] = []
     for (const { cat, items: kitems, indices } of Object.values(catGroups)) {
-      const color = cat.color
       const label = cat.label.toUpperCase()
       // Label with the category's TRUE total (full store), not the count of
       // drawn nodes — the graph only renders a capped preview per category, so
@@ -649,16 +657,30 @@ export function MemoryGraph({ className, query, highlightIds, hitKinds, hitTags,
           if (cy2 > maxY) maxY = cy2
         }
       }
-      const lx = (minX + maxX) / 2
-      const ly = (minY + maxY) / 2
-      const regionW = maxX - minX
-      const regionH = maxY - minY
-
-      // Scale font to fit within the region width, clamped to a sensible range
-      const charW = 0.6  // rough em-width per char at 1px font-size
-      const fitsW = regionW / (label.length * charW * 1.15)
-      const fitsH = regionH * 0.35
-      const fontSize = Math.max(28, Math.min(120, Math.min(fitsW, fitsH)))
+      labelRequests.push({
+        id: cat.id, text: label, weight: count,
+        cx: (minX + maxX) / 2, cy: (minY + maxY) / 2,
+        regionW: maxX - minX, regionH: maxY - minY,
+      })
+      labelDraws.push({ cat, label, count })
+    }
+    // Font by region, then shrink and move labels that would overlap (label-layout.ts).
+    // Width measured on the drawn SVG (bold Cyrillic capitals with letter-spacing
+    // run wider than any per-character guess); jsdom has no layout and gets the estimate.
+    const probe = g.append("text")
+      .attr("font-size", 100).attr("font-weight", "900").attr("letter-spacing", "0.10em")
+      .attr("visibility", "hidden")
+    const measureEm: MeasureEm = text => {
+      probe.text(text)
+      const node = probe.node() as SVGTextElement | null
+      const w = node && typeof node.getComputedTextLength === "function" ? node.getComputedTextLength() : 0
+      return w > 0 ? w / 100 : estimateEm(text)
+    }
+    const placedLabels = placeLabels(labelRequests, width, height, showKindLabels ? measureEm : estimateEm)
+    probe.remove()
+    labelDraws.forEach(({ cat, label, count }, i) => {
+      const color = cat.color
+      const { x: lx, y: ly, fontSize } = placedLabels[i]
 
       // Both texts share a group so a region hit can pulse them together as
       // one unit (memory-label-hit, see the highlightIds effect + globals.css)
@@ -686,12 +708,12 @@ export function MemoryGraph({ className, query, highlightIds, hitKinds, hitTags,
         .attr("x", lx).attr("y", showKindLabels ? ly + fontSize * 0.65 : ly)
         .attr("text-anchor", "middle")
         .attr("dominant-baseline", "middle")
-        .attr("font-size", Math.max(13, fontSize * 0.20)).attr("font-weight", "700")
+        .attr("font-size", countFont(fontSize)).attr("font-weight", "700")
         .attr("letter-spacing", "0.08em")
         .attr("fill", color).attr("fill-opacity", 0.55)
         .attr("pointer-events", "none")
         .text(showKindLabels ? `${count} ${count === 1 ? "item" : "items"}` : String(count))
-    }
+    })
 
     // Synapses — faint lines between nodes that share at least two tags
     const synapseGroup = g.append("g").attr("pointer-events", "none")
